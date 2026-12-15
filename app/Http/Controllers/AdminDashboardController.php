@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Carbon\Carbon;
 use App\Models\Employee;
 use App\Models\Department;
@@ -17,21 +18,34 @@ class AdminDashboardController extends Controller
 {
     public function index(Request $request)
     {
+        AttendanceController::autoTimeOutIfPastFive();
+
         $user = session('user');
 
         if (empty($user['is_head'])) {
-            abort(403, 'Access Denied: The Admin Dashboard is for Department Heads Only.');
+            abort(403, 'Access Denied: The Admin Dashboard is restricted to Department Heads only.');
         }
 
-        $deptCode = $user['dept_code'];
-        $isItHead = ($deptCode === 'DPT02');
-        $search = $request->query('search');
-        $deptFilter = $request->query('dept_filter');
+        $deptCode      = $user['dept_code'];
+        $isItHead      = ($deptCode === 'DPT02');
+        $isHrHead      = ($deptCode === 'DPT01');
+        $isFinanceHead = ($deptCode === 'DPT03');
+        $today         = Carbon::today('Asia/Manila')->toDateString();
+
+        $search          = $request->query('search');
+        $deptFilter      = $request->query('dept_filter');
+        $attDeptFilter   = $request->query('att_dept');
+        $attStatusFilter = $request->query('att_status');
+        $lvDeptFilter    = $request->query('lv_dept');
+        $lvStatusFilter  = $request->query('lv_status');
+        $salDeptFilter   = $request->query('sal_dept');
+        $payStatusFilter = $request->query('pay_status');
 
         // 1. Employee Directory
+        $canViewAllEmployees = ($isItHead || $isHrHead);
         $employees = Employee::with(['department', 'position'])
-            ->when(!$isItHead, fn($q) => $q->where('DeptCode', $deptCode))
-            ->when($isItHead && $deptFilter, fn($q) => $q->where('DeptCode', $deptFilter))
+            ->when(!$canViewAllEmployees, fn($q) => $q->where('DeptCode', $deptCode))
+            ->when($canViewAllEmployees && $deptFilter, fn($q) => $q->where('DeptCode', $deptFilter))
             ->when($search, function ($query, $search) {
                 $query->where(function ($q) use ($search) {
                     $q->where('EmployeeID', 'like', "%{$search}%")
@@ -42,29 +56,39 @@ class AdminDashboardController extends Controller
             ->orderBy('EmployeeID')
             ->get();
 
-        $allEmployees = Employee::orderBy('EmployeeID')->get();
+        $allEmployees = Employee::with('department')->orderBy('EmployeeID')->get();
 
-        // 2. Attendance Logs: HR Head (DPT01) sees ALL depts; others see only their dept
-        $attendances = Attendance::with('employee')
-            ->when($deptCode !== 'DPT01', function ($q) use ($deptCode) {
-                $q->whereHas('employee', fn($emp) => $emp->where('DeptCode', $deptCode));
+        // 2. Attendance Logs (HR Head: all depts & dates; IT & Finance Heads: today only for own dept)
+        $attendances = Attendance::with(['employee.department'])
+            ->when(!$isHrHead, function ($q) use ($deptCode, $today) {
+                $q->where('AttendanceDate', $today)
+                  ->whereHas('employee', fn($emp) => $emp->where('DeptCode', $deptCode));
             })
+            ->when($isHrHead && $attDeptFilter, function ($q) use ($attDeptFilter) {
+                $q->whereHas('employee', fn($emp) => $emp->where('DeptCode', $attDeptFilter));
+            })
+            ->when($isHrHead && $attStatusFilter, fn($q) => $q->where('AttendanceStatus', $attStatusFilter))
             ->orderBy('AttendanceDate', 'desc')
+            ->orderBy('TimeIn', 'desc')
             ->get();
 
-        // 3. Leave Applications: HR Head (DPT01) sees ALL depts; others see only their dept
-        $leaves = LeaveApplication::with(['employee', 'leaveType'])
-            ->when($deptCode !== 'DPT01', function ($q) use ($deptCode) {
-                $q->whereHas('employee', fn($emp) => $emp->where('DeptCode', $deptCode));
-            })
-            ->orderBy('StartDate', 'desc')
-            ->get();
+        // 3. Leave Applications (HR Head DPT01 only)
+        $leaves = $isHrHead
+            ? LeaveApplication::with(['employee.department', 'leaveType'])
+                ->when($lvDeptFilter, function ($q) use ($lvDeptFilter) {
+                    $q->whereHas('employee', fn($emp) => $emp->where('DeptCode', $lvDeptFilter));
+                })
+                ->when($lvStatusFilter, fn($q) => $q->where('ApprovalStatus', $lvStatusFilter))
+                ->orderBy('StartDate', 'desc')
+                ->get()
+            : collect();
 
-        // 4. Finance Head (DPT03): kita ang ALL Payrolls, Salaries, at Itemized Deductions ng ALL depts
-        $payrolls = Payroll::with('employee')
-            ->when($deptCode !== 'DPT03', function ($q) use ($deptCode) {
+        // 4. Finance Head: Payrolls, Basic Salaries, & Components
+        $payrolls = Payroll::with(['employee.department'])
+            ->when(!$isFinanceHead, function ($q) use ($deptCode) {
                 $q->whereHas('employee', fn($emp) => $emp->where('DeptCode', $deptCode));
             })
+            ->when($isFinanceHead && $payStatusFilter, fn($q) => $q->where('PayrollStatus', $payStatusFilter))
             ->orderBy('PayrollID', 'desc')
             ->get();
 
@@ -75,9 +99,12 @@ class AdminDashboardController extends Controller
                 'employee_salary_t.*',
                 'employee_t.FirstName',
                 'employee_t.LastName',
+                'employee_t.DeptCode',
                 'department_t.DeptName'
             )
-            ->when($deptCode !== 'DPT03', fn($q) => $q->where('employee_t.DeptCode', $deptCode))
+            ->when(!$isFinanceHead, fn($q) => $q->where('employee_t.DeptCode', $deptCode))
+            ->when($isFinanceHead && $salDeptFilter, fn($q) => $q->where('employee_t.DeptCode', $salDeptFilter))
+            ->orderBy('employee_salary_t.SalaryID', 'desc')
             ->get();
 
         $payrollItems = DB::table('payroll_item_t')
@@ -95,36 +122,38 @@ class AdminDashboardController extends Controller
                 'payroll_component_t.ComponentType',
                 'payroll_item_t.Amount'
             )
-            ->when($deptCode !== 'DPT03', fn($q) => $q->where('employee_t.DeptCode', $deptCode))
-            ->orderBy('payroll_item_t.PayrollID')
+            ->when(!$isFinanceHead, fn($q) => $q->where('employee_t.DeptCode', $deptCode))
+            ->orderBy('payroll_item_t.PayrollID', 'desc')
             ->get();
 
-        // Summary Stat Cards Data (scoped automatically sa view ng naka-login na Head)
-        $today = Carbon::today()->toDateString();
+        $payrollComponents = DB::table('payroll_component_t')->orderBy('ComponentType')->orderBy('ComponentName')->get();
+
         $stats = [
             'employees'      => $employees->count(),
             'present_today'  => $attendances->where('AttendanceDate', $today)->count(),
-            'pending_leaves' => $leaves->where('ApprovalStatus', 'Pending')->count(),
+            'pending_leaves' => $isHrHead ? $leaves->where('ApprovalStatus', 'Pending')->count() : 0,
             'payrolls'       => $payrolls->count(),
         ];
 
         $departments = Department::all();
         $positions = Position::all();
-        $permissions = json_decode(Storage::get('permissions.json'), true);
+        $permissions = json_decode(Storage::get('permissions.json'), true) ?? [];
         $passwordOverrides = Storage::exists('password_overrides.json')
             ? json_decode(Storage::get('password_overrides.json'), true)
             : [];
 
         return view('admin', compact(
-            'employees', 'allEmployees', 'attendances', 'leaves', 'payrolls', 'salaries', 'payrollItems',
-            'departments', 'positions', 'permissions', 'passwordOverrides', 'search', 'deptFilter', 'stats'
+            'employees', 'allEmployees', 'attendances', 'leaves', 'payrolls', 'salaries',
+            'payrollItems', 'payrollComponents', 'departments', 'positions', 'permissions',
+            'passwordOverrides', 'search', 'deptFilter', 'attDeptFilter', 'attStatusFilter',
+            'lvDeptFilter', 'lvStatusFilter', 'salDeptFilter', 'payStatusFilter', 'stats'
         ));
     }
 
     public function storeEmployee(Request $request)
     {
         if (session('user.dept_code') !== 'DPT02') {
-            abort(403, 'Access Denied: Only IT Head can add employees.');
+            abort(403, 'Access Denied: Only the IT Head can add new employees.');
         }
 
         $request->validate([
@@ -141,9 +170,11 @@ class AdminDashboardController extends Controller
             'DateHired'        => 'required|date|after_or_equal:BirthDate',
             'EmploymentStatus' => 'required|in:Regular,Probationary,Contractual,Inactive',
         ], [
-            'BirthDate.before' => 'The employee must be at least 18 years old.',
-            'ContactNo.regex'  => 'The contact number must be an 11-digit Philippine mobile number.',
-            'Email.unique'     => 'This email address is already being used by another employee.',
+            'EmployeeID.unique'        => 'This Employee ID already exists.',
+            'BirthDate.before'         => 'The employee must be at least 18 years old.',
+            'ContactNo.regex'          => 'Contact number must be a valid 11-digit Philippine mobile number (e.g., 09171234567).',
+            'Email.unique'             => 'This email address is already registered to another employee.',
+            'DateHired.after_or_equal' => 'Date Hired cannot be earlier than Birth Date.',
         ]);
 
         Employee::create($request->only([
@@ -151,13 +182,13 @@ class AdminDashboardController extends Controller
             'BirthDate', 'Gender', 'ContactNo', 'Email', 'Address', 'DateHired', 'EmploymentStatus'
         ]));
 
-        return back()->with('success', "Employee {$request->EmployeeID} added successfully!");
+        return back()->with('success', "Employee {$request->EmployeeID} has been added successfully.");
     }
 
     public function updateEmployee(Request $request, $employeeId)
     {
-        if (session('user.dept_code') !== 'DPT02') {
-            abort(403, 'Access Denied: Only IT Head can edit employees.');
+        if (session('user.dept_code') !== 'DPT01') {
+            abort(403, 'Access Denied: Only the HR Head is authorized to edit employee records.');
         }
 
         $employee = Employee::where('EmployeeID', $employeeId)->firstOrFail();
@@ -175,9 +206,10 @@ class AdminDashboardController extends Controller
             'DateHired'        => 'required|date|after_or_equal:BirthDate',
             'EmploymentStatus' => 'required|in:Regular,Probationary,Contractual,Inactive',
         ], [
-            'BirthDate.before' => 'The employee must be at least 18 years old.',
-            'ContactNo.regex'  => 'The contact number must be an 11-digit Philippine mobile number.',
-            'Email.unique'     => 'This email address is already being used by another employee.',
+            'BirthDate.before'         => 'The employee must be at least 18 years old.',
+            'ContactNo.regex'          => 'Contact number must be a valid 11-digit Philippine mobile number (e.g., 09171234567).',
+            'Email.unique'             => 'This email address is already registered to another employee.',
+            'DateHired.after_or_equal' => 'Date Hired cannot be earlier than Birth Date.',
         ]);
 
         $employee->update($request->only([
@@ -185,18 +217,21 @@ class AdminDashboardController extends Controller
             'BirthDate', 'Gender', 'ContactNo', 'Email', 'Address', 'DateHired', 'EmploymentStatus'
         ]));
 
-        return back()->with('success', "Employee {$employeeId} updated successfully!");
+        return back()->with('success', "Employee {$employeeId} record has been updated successfully.");
     }
 
     public function updateEmployeePassword(Request $request)
     {
         if (session('user.dept_code') !== 'DPT02') {
-            abort(403, 'Access Denied: Only IT Head can manage passwords.');
+            abort(403, 'Access Denied: Only the IT Head can reset or manage employee passwords.');
         }
 
         $request->validate([
             'EmployeeID'   => 'required|exists:employee_t,EmployeeID',
             'new_password' => 'nullable|string|min:4|max:100',
+        ], [
+            'EmployeeID.required' => 'Please select an employee first.',
+            'new_password.min'    => 'Custom password must be at least 4 characters long.',
         ]);
 
         $overrides = Storage::exists('password_overrides.json')
@@ -205,28 +240,66 @@ class AdminDashboardController extends Controller
 
         if ($request->filled('new_password')) {
             $overrides[$request->EmployeeID] = $request->new_password;
-            $msg = "Custom password set for {$request->EmployeeID}!";
+            $msg = "Custom password has been set for {$request->EmployeeID}.";
         } else {
             unset($overrides[$request->EmployeeID]);
-            $msg = "Password for {$request->EmployeeID} reset to default (LastName + BirthDate).";
+            $msg = "Password for {$request->EmployeeID} has been reset to default (LastName + BirthDate).";
         }
 
         Storage::put('password_overrides.json', json_encode($overrides, JSON_PRETTY_PRINT));
         return back()->with('success', $msg);
     }
 
+    public function storeSalary(Request $request)
+    {
+        if (session('user.dept_code') !== 'DPT03') {
+            abort(403, 'Access Denied: Only the Finance Head can add basic salary records.');
+        }
+
+        $request->validate([
+            'EmployeeID'    => 'required|exists:employee_t,EmployeeID',
+            'BasicSalary'   => 'required|numeric|min:1',
+            'EffectiveDate' => 'required|date',
+            'EndDate'       => 'nullable|date|after_or_equal:EffectiveDate',
+        ], [
+            'BasicSalary.min'        => 'Basic salary must be greater than 0.',
+            'EndDate.after_or_equal' => 'End Date cannot be earlier than Effective Date.',
+        ]);
+
+        if (!$request->filled('EndDate')) {
+            DB::table('employee_salary_t')
+                ->where('EmployeedID', $request->EmployeeID)
+                ->whereNull('EndDate')
+                ->update(['EndDate' => $request->EffectiveDate]);
+        }
+
+        $nextSalaryId = ((int) DB::table('employee_salary_t')->max('SalaryID')) + 1;
+
+        DB::table('employee_salary_t')->insert([
+            'SalaryID'      => $nextSalaryId,
+            'EmployeedID'   => $request->EmployeeID,
+            'BasicSalary'   => $request->BasicSalary,
+            'EffectiveDate' => $request->EffectiveDate,
+            'EndDate'       => $request->EndDate,
+        ]);
+
+        return back()->with('success', "Basic salary for {$request->EmployeeID} has been saved successfully.");
+    }
+
     public function storePayroll(Request $request)
     {
+        if (session('user.dept_code') !== 'DPT03') {
+            abort(403, 'Access Denied: Only the Finance Head can encode payroll records.');
+        }
+
         $request->validate([
-            'EmployeeID'      => 'required|exists:employee_t,EmployeeID',
-            'PayPeriodStart'  => 'required|date',
-            'PayPeriodEnd'    => 'required|date|after_or_equal:PayPeriodStart',
-            'GrossPay'        => 'required|numeric|min:1',
-            'TotalDeductions' => 'required|numeric|min:0|lte:GrossPay',
-            'PaymentDate'     => 'required|date',
-            'PayrollStatus'   => 'required|in:Pending,Processed,Released',
+            'EmployeeID'     => 'required|exists:employee_t,EmployeeID',
+            'PayPeriodStart' => 'required|date',
+            'PayPeriodEnd'   => 'required|date|after_or_equal:PayPeriodStart',
+            'PaymentDate'    => 'required|date',
+            'PayrollStatus'  => 'required|in:Pending,Processed,Released',
         ], [
-            'TotalDeductions.lte' => 'Total Deductions cannot be greater than Gross Pay.',
+            'PayPeriodEnd.after_or_equal' => 'Pay Period End cannot be earlier than Pay Period Start.',
         ]);
 
         $duplicatePayroll = Payroll::where('EmployeeID', $request->EmployeeID)
@@ -235,25 +308,110 @@ class AdminDashboardController extends Controller
             ->exists();
 
         if ($duplicatePayroll) {
-            return back()->withErrors(['payroll' => 'Payroll has already been encoded for the employee for this pay period.']);
+            return back()->withErrors([
+                'payroll' => 'A payroll record already exists for this employee during the selected pay period.'
+            ]);
         }
 
         $nextPayrollId = (Payroll::max('PayrollID') ?? 1000) + 1;
-        $netPay = $request->GrossPay - $request->TotalDeductions;
 
-        Payroll::create([
-            'PayrollID'       => $nextPayrollId,
-            'EmployeeID'      => $request->EmployeeID,
-            'PayPeriodStart'  => $request->PayPeriodStart,
-            'PayPeriodEnd'    => $request->PayPeriodEnd,
-            'GrossPay'        => $request->GrossPay,
-            'TotalDeductions' => $request->TotalDeductions,
-            'NetPay'          => $netPay,
-            'PaymentDate'     => $request->PaymentDate,
-            'PayrollStatus'   => $request->PayrollStatus,
+        try {
+            Payroll::create([
+                'PayrollID'       => $nextPayrollId,
+                'EmployeeID'      => $request->EmployeeID,
+                'PayPeriodStart'  => $request->PayPeriodStart,
+                'PayPeriodEnd'    => $request->PayPeriodEnd,
+                'GrossPay'        => 0,
+                'TotalDeductions' => 0,
+                'NetPay'          => 0,
+                'PaymentDate'     => $request->PaymentDate,
+                'PayrollStatus'   => $request->PayrollStatus,
+            ]);
+        } catch (\Exception $e) {
+            return back()->withErrors(['payroll' => 'Database Validation Error: ' . $e->getMessage()]);
+        }
+
+        return back()->with('success', "Payroll #{$nextPayrollId} created. Add earnings and deductions components below to compute Gross and Net Pay.");
+    }
+
+    public function updatePayroll(Request $request, $payrollId)
+    {
+        if (session('user.dept_code') !== 'DPT03') {
+            abort(403, 'Access Denied: Only the Finance Head can update payroll records.');
+        }
+
+        $payroll = Payroll::where('PayrollID', $payrollId)->firstOrFail();
+
+        $request->validate([
+            'PaymentDate'   => 'required|date',
+            'PayrollStatus' => 'required|in:Pending,Processed,Released',
         ]);
 
-        return back()->with('success', "Payroll #{$nextPayrollId} encoded successfully!");
+        $payroll->update([
+            'PaymentDate'   => $request->PaymentDate,
+            'PayrollStatus' => $request->PayrollStatus,
+        ]);
+
+        return back()->with('success', "Payroll #{$payrollId} payment date and status updated successfully.");
+    }
+
+    public function storePayrollItem(Request $request)
+    {
+        if (session('user.dept_code') !== 'DPT03') {
+            abort(403, 'Access Denied: Only the Finance Head can add payroll component items.');
+        }
+
+        $request->validate([
+            'PayrollID'   => 'required|exists:payroll_t,PayrollID',
+            'ComponentID' => 'required|exists:payroll_component_t,ComponentID',
+            'Amount'      => 'required|numeric|min:0.01',
+        ], [
+            'PayrollID.required'   => 'Please select a valid Payroll ID.',
+            'ComponentID.required' => 'Please select an earning or deduction component.',
+            'Amount.min'           => 'Component amount must be greater than 0.',
+        ]);
+
+        $insertData = [
+            'PayrollID'   => $request->PayrollID,
+            'ComponentID' => $request->ComponentID,
+            'Amount'      => $request->Amount,
+        ];
+
+        if (Schema::hasColumn('payroll_item_t', 'PayrollItemID')) {
+            $insertData['PayrollItemID'] = ((int) DB::table('payroll_item_t')->max('PayrollItemID')) + 1;
+        }
+
+        DB::table('payroll_item_t')->insert($insertData);
+
+        // Recalculate total earnings and deductions from all items belonging to this PayrollID
+        $items = DB::table('payroll_item_t')
+            ->join('payroll_component_t', 'payroll_item_t.ComponentID', '=', 'payroll_component_t.ComponentID')
+            ->where('payroll_item_t.PayrollID', $request->PayrollID)
+            ->select('payroll_component_t.ComponentType', 'payroll_item_t.Amount')
+            ->get();
+
+        $totalEarnings = 0;
+        $totalDeductions = 0;
+
+        foreach ($items as $item) {
+            $val = (float) preg_replace('/[^0-9.-]/', '', $item->Amount);
+            if (strtolower($item->ComponentType) === 'deduction') {
+                $totalDeductions += $val;
+            } else {
+                $totalEarnings += $val;
+            }
+        }
+
+        $payroll = Payroll::where('PayrollID', $request->PayrollID)->first();
+        if ($payroll) {
+            $payroll->update([
+                'GrossPay'        => $totalEarnings,
+                'TotalDeductions' => $totalDeductions,
+                'NetPay'          => $totalEarnings - $totalDeductions,
+            ]);
+        }
+
+        return back()->with('success', "Component added to Payroll #{$request->PayrollID}. Gross Pay, Deductions, and Net Pay updated.");
     }
 
     public function storeDepartment(Request $request)
@@ -261,24 +419,29 @@ class AdminDashboardController extends Controller
         $request->validate([
             'DeptCode' => 'required|alpha_num|max:50|unique:department_t,DeptCode',
             'DeptName' => 'required|string|max:50',
+        ], [
+            'DeptCode.unique' => 'This Department Code already exists.',
         ]);
 
         Department::create($request->only('DeptCode', 'DeptName'));
-        return back()->with('success', 'Department added!');
+        return back()->with('success', 'New department has been added successfully.');
     }
 
     public function updatePermissions(Request $request)
     {
-        $current = json_decode(Storage::get('permissions.json'), true);
+        $current = json_decode(Storage::get('permissions.json'), true) ?? [];
         $submitted = $request->input('perms', []);
 
         foreach ($current as $dept => $flags) {
+            if ($dept === 'DPT02') {
+                continue;
+            }
             foreach ($flags as $key => $val) {
                 $current[$dept][$key] = isset($submitted[$dept][$key]);
             }
         }
 
         Storage::put('permissions.json', json_encode($current, JSON_PRETTY_PRINT));
-        return back()->with('success', 'Permissions updated! Will take effect upon next login.');
+        return back()->with('success', 'Department permissions updated successfully! Changes will take effect upon next login.');
     }
 }

@@ -10,8 +10,8 @@ class AuthController extends Controller
 {
     public function showLogin(Request $request)
     {
-        $roleType =$request->query('type', 'employee');
-        return view('login', compact('roleType'));
+    $roleType = $request->query('type', 'employee');
+    return view('login', compact('roleType'));
     }
 
     public function login(Request $request)

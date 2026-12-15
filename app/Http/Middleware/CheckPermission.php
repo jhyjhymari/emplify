@@ -21,8 +21,13 @@ class CheckPermission
             return redirect()->route('login');
         }
 
+        // IT Head (DPT02) is never restricted by permission overrides
+        if (($user['dept_code'] ?? '') === 'DPT02') {
+            return $next($request);
+        }
+
         if ($permission && empty($user['permissions'][$permission])) {
-            abort(403, 'Access Denied: You do not have permission.');
+            abort(403, 'Access Denied: You do not have permission to perform this action.');
         }
 
         return $next($request);
