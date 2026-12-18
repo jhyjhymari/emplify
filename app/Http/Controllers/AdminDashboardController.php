@@ -13,6 +13,7 @@ use App\Models\Position;
 use App\Models\Attendance;
 use App\Models\LeaveApplication;
 use App\Models\Payroll;
+use App\Services\PayrollCalculator;
 
 class AdminDashboardController extends Controller
 {
@@ -283,6 +284,10 @@ class AdminDashboardController extends Controller
             'EndDate'       => $request->EndDate,
         ]);
 
+        foreach (Payroll::where('EmployeeID', $request->EmployeeID)->get() as $payroll) {
+            $this->recalculatePayrollTotals($payroll);
+        }
+
         return back()->with('success', "Basic salary for {$request->EmployeeID} has been saved successfully.");
     }
 
@@ -313,6 +318,17 @@ class AdminDashboardController extends Controller
             ]);
         }
 
+        $basicSalary = $this->applicableBasicSalary(
+            $request->EmployeeID,
+            $request->PayPeriodEnd
+        );
+
+        if ($basicSalary === null) {
+            return back()->withErrors([
+                'payroll' => 'No applicable basic salary exists for this employee on the pay period end date.'
+            ]);
+        }
+
         $nextPayrollId = (Payroll::max('PayrollID') ?? 1000) + 1;
 
         try {
@@ -321,9 +337,9 @@ class AdminDashboardController extends Controller
                 'EmployeeID'      => $request->EmployeeID,
                 'PayPeriodStart'  => $request->PayPeriodStart,
                 'PayPeriodEnd'    => $request->PayPeriodEnd,
-                'GrossPay'        => 0,
+                'GrossPay'        => $basicSalary,
                 'TotalDeductions' => 0,
-                'NetPay'          => 0,
+                'NetPay'          => $basicSalary,
                 'PaymentDate'     => $request->PaymentDate,
                 'PayrollStatus'   => $request->PayrollStatus,
             ]);
@@ -371,6 +387,25 @@ class AdminDashboardController extends Controller
             'Amount.min'           => 'Component amount must be greater than 0.',
         ]);
 
+        $component = DB::table('payroll_component_t')
+            ->where('ComponentID', $request->ComponentID)
+            ->first();
+
+        if ($component && strcasecmp(trim($component->ComponentName), 'Basic Salary') === 0) {
+            return back()->withErrors([
+                'payrollItem' => 'Basic Salary must come from the employee salary record and cannot be added as a payroll component.'
+            ]);
+        }
+
+        $payroll = Payroll::where('PayrollID', $request->PayrollID)->firstOrFail();
+        $basicSalary = $this->applicableBasicSalary($payroll->EmployeeID, $payroll->PayPeriodEnd);
+
+        if ($basicSalary === null) {
+            return back()->withErrors([
+                'payrollItem' => 'No applicable basic salary exists for this employee on the pay period end date.'
+            ]);
+        }
+
         $insertData = [
             'PayrollID'   => $request->PayrollID,
             'ComponentID' => $request->ComponentID,
@@ -382,36 +417,66 @@ class AdminDashboardController extends Controller
         }
 
         DB::table('payroll_item_t')->insert($insertData);
+        $this->recalculatePayrollTotals($payroll);
 
-        // Recalculate total earnings and deductions from all items belonging to this PayrollID
+        return back()->with('success', "Component added to Payroll #{$request->PayrollID}. Gross Pay, Deductions, and Net Pay updated.");
+    }
+
+    private function applicableBasicSalary($employeeId, $payPeriodEnd): ?float
+    {
+        $salary = DB::table('employee_salary_t')
+            ->where('EmployeedID', $employeeId)
+            ->where('EffectiveDate', '<=', $payPeriodEnd)
+            ->where(function ($query) use ($payPeriodEnd) {
+                $query->whereNull('EndDate')
+                    ->orWhere('EndDate', '>=', $payPeriodEnd);
+            })
+            ->orderByDesc('EffectiveDate')
+            ->orderByDesc('SalaryID')
+            ->first();
+
+        return $salary ? (float) preg_replace('/[^0-9.-]/', '', $salary->BasicSalary) : null;
+    }
+
+    private function recalculatePayrollTotals(Payroll $payroll): bool
+    {
+        $basicSalary = $this->applicableBasicSalary($payroll->EmployeeID, $payroll->PayPeriodEnd);
+
+        if ($basicSalary === null) {
+            return false;
+        }
+
         $items = DB::table('payroll_item_t')
             ->join('payroll_component_t', 'payroll_item_t.ComponentID', '=', 'payroll_component_t.ComponentID')
-            ->where('payroll_item_t.PayrollID', $request->PayrollID)
-            ->select('payroll_component_t.ComponentType', 'payroll_item_t.Amount')
+            ->where('payroll_item_t.PayrollID', $payroll->PayrollID)
+            ->select(
+                'payroll_component_t.ComponentName',
+                'payroll_component_t.ComponentType',
+                'payroll_item_t.Amount'
+            )
             ->get();
 
-        $totalEarnings = 0;
-        $totalDeductions = 0;
+        $earnings = [];
+        $deductions = [];
 
         foreach ($items as $item) {
-            $val = (float) preg_replace('/[^0-9.-]/', '', $item->Amount);
-            if (strtolower($item->ComponentType) === 'deduction') {
-                $totalDeductions += $val;
+            $amount = (float) preg_replace('/[^0-9.-]/', '', $item->Amount);
+
+            if (strcasecmp(trim($item->ComponentName), 'Basic Salary') === 0) {
+                continue;
+            }
+
+            if (strtolower(trim($item->ComponentType)) === 'deduction') {
+                $deductions[] = $amount;
             } else {
-                $totalEarnings += $val;
+                $earnings[] = $amount;
             }
         }
 
-        $payroll = Payroll::where('PayrollID', $request->PayrollID)->first();
-        if ($payroll) {
-            $payroll->update([
-                'GrossPay'        => $totalEarnings,
-                'TotalDeductions' => $totalDeductions,
-                'NetPay'          => $totalEarnings - $totalDeductions,
-            ]);
-        }
+        $totals = PayrollCalculator::calculate($basicSalary, $earnings, $deductions);
+        $payroll->update($totals);
 
-        return back()->with('success', "Component added to Payroll #{$request->PayrollID}. Gross Pay, Deductions, and Net Pay updated.");
+        return true;
     }
 
     public function storeDepartment(Request $request)

@@ -1,0 +1,23 @@
+{
+    "DPT02": {
+        "manage_departments": false,
+        "manage_permissions": true,
+        "view_attendance": false,
+        "approve_leave": false,
+        "view_payroll": false
+    },
+    "DPT01": {
+        "manage_departments": true,
+        "manage_permissions": false,
+        "view_attendance": true,
+        "approve_leave": true,
+        "view_payroll": true
+    },
+    "DPT03": {
+        "manage_departments": false,
+        "manage_permissions": false,
+        "view_attendance": false,
+        "approve_leave": false,
+        "view_payroll": true
+    }
+}
